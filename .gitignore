@@ -1,3 +1,8 @@
+# Local development tests and sample packages
+/Tests/
+/Sample Manifest/
+/.gitattributes
+
 # .NET
 bin/
 obj/
@@ -46,6 +51,17 @@ Desktop.ini
 
 # OSX
 .DS_Store
+
+# Local Matt skills configuration and artifacts
+/AGENTS.md
+/CLAUDE.md
+/docs/
+/.scratch/
+GLOSSARY.md
+GLOSSARY-MAP.md
+CONTEXT.md
+CONTEXT-MAP.md
+/src/*/docs/adr/
 
 screenshots/
 # ��������

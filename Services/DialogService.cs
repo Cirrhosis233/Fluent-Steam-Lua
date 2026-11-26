@@ -7,7 +7,7 @@ namespace SteamLuaManager.Services;
 
 public sealed class DialogService : IDialogService
 {
-    public Task<bool> ShowConfirmAsync(string title, string message, string? primaryText = null, string? closeText = null) =>
+    public Task<bool> ShowConfirmAsync(string title, string message, string? primaryText = null, string? closeText = null, bool defaultToClose = false) =>
         ShowDialogOnUiAsync(() => new ContentDialog
         {
             Title = title,
@@ -19,7 +19,7 @@ public sealed class DialogService : IDialogService
             },
             PrimaryButtonText = primaryText ?? L.Get("Common_Confirm"),
             CloseButtonText = closeText ?? L.Get("Common_Cancel"),
-            DefaultButton = ContentDialogButton.Primary
+            DefaultButton = defaultToClose ? ContentDialogButton.Close : ContentDialogButton.Primary
         }, L.Get("Svc_DlgShowConfirm"));
 
     // 所有弹框走这里串行：InvokeAsync + async lambda 得到 Task<Task>，必须 await 两次才真正等到用户点掉对话框，

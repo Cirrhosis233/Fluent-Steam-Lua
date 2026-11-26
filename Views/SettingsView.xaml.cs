@@ -1,6 +1,7 @@
 ﻿using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Animation;
+using SteamLuaManager.ViewModels;
 
 namespace SteamLuaManager.Views;
 
@@ -11,6 +12,32 @@ public partial class SettingsView : UserControl
     public SettingsView()
     {
         InitializeComponent();
+    }
+
+    private void SaveHubcapKey_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (DataContext is SettingsViewModel vm)
+                vm.SaveHubcapKey(HubcapApiKeyBox.Password);
+        }
+        finally
+        {
+            HubcapApiKeyBox.Clear();
+        }
+    }
+
+    private void ClearHubcapKey_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (DataContext is SettingsViewModel vm)
+                vm.ClearHubcapKey();
+        }
+        finally
+        {
+            HubcapApiKeyBox.Clear();
+        }
     }
 
     private void TabControl_SelectionChanged(object sender, SelectionChangedEventArgs e)

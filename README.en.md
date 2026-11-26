@@ -44,6 +44,7 @@ A modern, lightweight Steam Lua library manager built with WPF + Fluent Design. 
 #### Library Management
 - Auto-reads imported games and shows cover art and localized names (three switchable layouts)
 - Search and import new games by AppID or game name
+- Use Hubcap as a separate import source for Lua and the accompanying depot manifests, preserving the package's manifest pins
 - Check DLC import status for the current game's manifest, with one-click DLC completion
 - Extract Lua manifests, achievement Bin files and Manifest files from games you own on a retail Steam account
 - Quickly disable or enable a game's Lua manifest without deleting it
@@ -94,6 +95,14 @@ A modern, lightweight Steam Lua library manager built with WPF + Fluent Design. 
 - Automatic update check (can be disabled)
 - Built-in issue feedback channel
 
+### Importing with Hubcap
+
+1. Save a Hubcap API key in Settings. You can refresh the daily allowance on the same page. The key is encrypted and stored locally.
+2. Select **Hubcap** on the game import page and search by AppID or game name. Searching does not download a package. A package download requires confirmation and may count against your daily allowance.
+3. The app checks for upstream package changes at startup for games imported through Hubcap. You can also select **Check Hubcap updates** on the home page. These checks do not download or apply updates. You can apply a detected change manually; if the local Lua was edited, the app backs it up after you confirm replacement.
+
+Hubcap is a separate import source and does not change the OpenSteamTool kernel's upstream manifest source. An upstream package change does not mean that Steam has released a newer version.
+
 ## Requirements
 
 - Windows 10 1809+ / Windows 11
@@ -102,6 +111,12 @@ A modern, lightweight Steam Lua library manager built with WPF + Fluent Design. 
 ## Building
 
 Prerequisites: [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0). The build automatically fetches the CloudRedirect native DLL (following the latest release of the maintained repo by default, requires network, with SHA256 verification). To reproduce an older build, pin the version: `dotnet build -p:CloudRedirectVersion=v2.6.5`.
+
+Build locally without publishing:
+
+```cmd
+dotnet build SteamLuaManager.csproj
+```
 
 Publish as a single-file executable:
 

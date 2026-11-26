@@ -35,6 +35,7 @@
     <!-- 从主工程链接入库所需的最小服务子集，避免复制代码导致逻辑分叉。
          这些文件仍归属主工程，两边编译的是同一份源码。 -->
     <Compile Include="..\Services\SteamDepotService.cs" Link="Linked\SteamDepotService.cs" />
+    <Compile Include="..\Services\MissingDepotKeysException.cs" Link="Linked\MissingDepotKeysException.cs" />
     <Compile Include="..\Services\ISteamDepotService.cs" Link="Linked\ISteamDepotService.cs" />
     <Compile Include="..\Services\SteamPathService.cs" Link="Linked\SteamPathService.cs" />
     <Compile Include="..\Services\ISteamPathService.cs" Link="Linked\ISteamPathService.cs" />

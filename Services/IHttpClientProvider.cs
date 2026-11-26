@@ -12,6 +12,10 @@ namespace SteamLuaManager.Services;
 public interface IHttpClientProvider
 {
     HttpClient GetClient(string name, TimeSpan timeout, Action<HttpClient>? configure = null);
+    // Default implementation preserves source compatibility while failing closed for callers that
+    // explicitly require a client whose handler cannot follow authenticated redirects.
+    HttpClient GetClientWithoutRedirects(string name, TimeSpan timeout, Action<HttpClient>? configure = null) =>
+        throw new NotSupportedException("This HTTP client provider does not support clients with redirects disabled.");
     Task<T> SendWithProxyRetryAsync<T>(string name, TimeSpan timeout, Func<HttpClient, Task<T>> sendAsync, Action<HttpClient>? configure = null, int maxAttempts = 3);
     Task SendWithProxyRetryAsync(string name, TimeSpan timeout, Func<HttpClient, Task> sendAsync, Action<HttpClient>? configure = null, int maxAttempts = 3);
     void Reset(string? name = null);
@@ -49,13 +53,19 @@ public sealed class HttpClientProvider : IHttpClientProvider, IDisposable
         try { Reset(); } catch { }
     }
 
-    public HttpClient GetClient(string name, TimeSpan timeout, Action<HttpClient>? configure = null)
+    public HttpClient GetClient(string name, TimeSpan timeout, Action<HttpClient>? configure = null) =>
+        GetClientCore(name, timeout, configure, allowAutoRedirect: true);
+
+    public HttpClient GetClientWithoutRedirects(string name, TimeSpan timeout, Action<HttpClient>? configure = null) =>
+        GetClientCore(name, timeout, configure, allowAutoRedirect: false);
+
+    private HttpClient GetClientCore(string name, TimeSpan timeout, Action<HttpClient>? configure, bool allowAutoRedirect)
     {
         var proxy = GetProxySnapshotCached();
-        var key = CacheKey(name, timeout);
+        var key = CacheKey(name, timeout, allowAutoRedirect);
         lock (_lock)
         {
-            return GetOrCreateLocked(key, timeout, configure, proxy);
+            return GetOrCreateLocked(key, timeout, configure, proxy, allowAutoRedirect);
         }
     }
 
@@ -105,9 +115,10 @@ public sealed class HttpClientProvider : IHttpClientProvider, IDisposable
         throw lastError!;
     }
 
-    private static string CacheKey(string name, TimeSpan timeout) => $"{name}|{timeout.Ticks}";
+    private static string CacheKey(string name, TimeSpan timeout, bool allowAutoRedirect) =>
+        $"{name}|{timeout.Ticks}|{(allowAutoRedirect ? "redirect" : "no-redirect")}";
 
-    private HttpClient GetOrCreateLocked(string key, TimeSpan timeout, Action<HttpClient>? configure, ProxySnapshot proxy)
+    private HttpClient GetOrCreateLocked(string key, TimeSpan timeout, Action<HttpClient>? configure, ProxySnapshot proxy, bool allowAutoRedirect)
     {
         if (_clients.TryGetValue(key, out var entry) && entry.ProxySignature == proxy.Signature)
             return entry.Client;
@@ -115,7 +126,7 @@ public sealed class HttpClientProvider : IHttpClientProvider, IDisposable
         // 淘汰旧实例只摘除不 Dispose（理由同上），新请求用新实例
         _clients.Remove(key);
 
-        var client = CreateClient(timeout, proxy);
+        var client = CreateClient(timeout, proxy, allowAutoRedirect);
         configure?.Invoke(client);
         _clients[key] = new ClientEntry(client, proxy.Signature);
         return client;
@@ -125,7 +136,7 @@ public sealed class HttpClientProvider : IHttpClientProvider, IDisposable
     // 旧实例靠 GC/终结器回收。之前这里直接 Dispose，是并发下载连环炸的根因。
     private void InvalidateIfCurrent(string name, TimeSpan timeout, HttpClient client)
     {
-        var key = CacheKey(name, timeout);
+        var key = CacheKey(name, timeout, allowAutoRedirect: true);
         lock (_lock)
         {
             if (_clients.TryGetValue(key, out var entry) && ReferenceEquals(entry.Client, client))
@@ -208,10 +219,11 @@ public sealed class HttpClientProvider : IHttpClientProvider, IDisposable
         }
     }
 
-    private static HttpClient CreateClient(TimeSpan timeout, ProxySnapshot proxy)
+    private HttpClient CreateClient(TimeSpan timeout, ProxySnapshot proxy, bool allowAutoRedirect)
     {
         var handler = new SocketsHttpHandler
         {
+            AllowAutoRedirect = allowAutoRedirect,
             UseProxy = proxy.UseProxy,
             Proxy = proxy.Proxy,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),

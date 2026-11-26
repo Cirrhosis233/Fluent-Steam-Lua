@@ -624,8 +624,7 @@ public class SteamDepotService : ISteamDepotService
                     : L.Get("Depot_PinNoManifest"));
 
             if (matchedItems == 0)
-                throw new InvalidOperationException(
-                    L.Get("Depot_KeyStoreEmpty", appId));
+                throw new MissingDepotKeysException(appId);
 
             var luaFolder = _steamPathService.GetLuaFolder();
             if (string.IsNullOrEmpty(luaFolder)) return null;

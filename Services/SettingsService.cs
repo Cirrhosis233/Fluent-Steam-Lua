@@ -42,6 +42,7 @@ public bool ShowTrainerSections { get; set; } = true;
     public string SavedAccountName { get; set; } = string.Empty;
     public string EncryptedManifestHubKey { get; set; } = string.Empty;
     public string ManifestHubKeyTime { get; set; } = string.Empty;
+    public string EncryptedHubcapApiKey { get; set; } = string.Empty;
     public string EncryptedRefreshToken { get; set; } = string.Empty;
     public string EncryptedGuardData { get; set; } = string.Empty;
     // 免启动破解用的 Steam Web API Key（选填）：补全模拟器成就/库存信息，不填则跳过

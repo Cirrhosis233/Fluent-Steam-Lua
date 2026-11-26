@@ -29,6 +29,10 @@ namespace SteamLuaManager.ViewModels;
 	private readonly IHttpClientProvider _httpClientProvider;
 	private readonly IDialogService _dialogService;
 	private readonly IArchiveImportService _archiveImport;
+	private readonly IHubcapCredentialStore _hubcapCredentialStore;
+	private readonly IHubcapPackageChangeService _hubcapPackageChangeService;
+	private readonly IHubcapCatalogService? _hubcapCatalogService;
+	private readonly IHubcapAcquisitionService? _hubcapAcquisitionService;
 	private List<GameInfo> _allGames = new();
 	private CancellationTokenSource? _refreshCts;
 	private CancellationTokenSource? _dlcQueryCts;
@@ -106,6 +110,26 @@ namespace SteamLuaManager.ViewModels;
 
 	[ObservableProperty]
 	private string _kernelUpdateBannerText = string.Empty;
+
+	[ObservableProperty]
+	private HubcapPackageChangeNotification? _hubcapPackageChangeNotification;
+
+	private readonly object _hubcapOperationLock = new();
+	private CancellationTokenSource? _hubcapStartupCheckCts;
+	private CancellationTokenSource? _hubcapManualCheckCts;
+	private CancellationTokenSource? _hubcapUpdateCts;
+	private long _hubcapCredentialGeneration;
+	private bool _hubcapStartupCheckStarted;
+	private bool _isHubcapDisposed;
+
+	[ObservableProperty]
+	private bool _isHubcapManualCheckRunning;
+
+	[ObservableProperty]
+	private string _hubcapManualCheckProgressText = string.Empty;
+
+	[ObservableProperty]
+	private string _hubcapManualCheckSummary = string.Empty;
 
 	private Timer? _statusMessageTimer;
 
@@ -197,7 +221,11 @@ namespace SteamLuaManager.ViewModels;
 		ISteamDepotService steamDepotService,
 		IHttpClientProvider httpClientProvider,
 		IDialogService dialogService,
-		IArchiveImportService archiveImport)
+		IArchiveImportService archiveImport,
+		IHubcapCredentialStore hubcapCredentialStore,
+		IHubcapPackageChangeService hubcapPackageChangeService,
+		IHubcapCatalogService? hubcapCatalogService = null,
+		IHubcapAcquisitionService? hubcapAcquisitionService = null)
 	{
 		_steamPathService = steamPathService;
 		_luaFileManager = luaFileManager;
@@ -209,7 +237,12 @@ namespace SteamLuaManager.ViewModels;
 
 		_dialogService = dialogService;
 		_archiveImport = archiveImport;
+		_hubcapCredentialStore = hubcapCredentialStore;
+		_hubcapPackageChangeService = hubcapPackageChangeService;
+		_hubcapCatalogService = hubcapCatalogService;
+		_hubcapAcquisitionService = hubcapAcquisitionService;
 		_luaFileManager.FilesChanged += OnFilesChanged;
+		_hubcapCredentialStore.CredentialChanged += OnHubcapCredentialChanged;
 		LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
 		WeakReferenceMessenger.Default.Register<LuaFolderChangedMessage>(this, (_, _) => OnRefreshRequested());
 		WeakReferenceMessenger.Default.Register<KernelUpdateAvailableMessage>(this, (_, m) => OnKernelUpdateAvailable(m));
@@ -226,6 +259,24 @@ namespace SteamLuaManager.ViewModels;
 
 	public void Dispose()
 	{
+		CancellationTokenSource? hubcapStartupCts;
+		CancellationTokenSource? hubcapManualCts;
+		CancellationTokenSource? hubcapUpdateCts;
+		lock (_hubcapOperationLock)
+		{
+			if (_isHubcapDisposed)
+				return;
+			_isHubcapDisposed = true;
+			_hubcapCredentialGeneration++;
+			hubcapStartupCts = _hubcapStartupCheckCts;
+			hubcapManualCts = _hubcapManualCheckCts;
+			hubcapUpdateCts = _hubcapUpdateCts;
+			_hubcapStartupCheckCts = null;
+		}
+		CancelHubcapCheckSafely(hubcapStartupCts);
+		CancelHubcapCheckSafely(hubcapManualCts);
+		CancelHubcapCheckSafely(hubcapUpdateCts);
+
 		var refreshCts = _refreshCts;
 		_refreshCts = null;
 		refreshCts?.Cancel();
@@ -241,6 +292,7 @@ namespace SteamLuaManager.ViewModels;
 		_searchDebounceTimer?.Stop();
 		_searchDebounceTimer = null;
 		_luaFileManager.FilesChanged -= OnFilesChanged;
+		_hubcapCredentialStore.CredentialChanged -= OnHubcapCredentialChanged;
 		LocalizationService.Instance.PropertyChanged -= OnLanguageChanged;
 		WeakReferenceMessenger.Default.Unregister<LuaFolderChangedMessage>(this);
 		WeakReferenceMessenger.Default.Unregister<KernelUpdateAvailableMessage>(this);
@@ -286,6 +338,501 @@ namespace SteamLuaManager.ViewModels;
 		catch { }
 		IsKernelUpdateBannerVisible = false;
 	}
+
+	public Task CheckHubcapPackageChangesOnStartupAsync()
+	{
+		CancellationTokenSource cts;
+		long credentialGeneration;
+		lock (_hubcapOperationLock)
+		{
+			if (_isHubcapDisposed || _hubcapStartupCheckStarted || _hubcapManualCheckCts is not null || !_hubcapCredentialStore.HasSavedKey)
+				return Task.CompletedTask;
+
+			_hubcapStartupCheckStarted = true;
+			credentialGeneration = _hubcapCredentialGeneration;
+			cts = new CancellationTokenSource();
+			_hubcapStartupCheckCts = cts;
+		}
+		CheckHubcapUpdatesCommand.NotifyCanExecuteChanged();
+
+		// Baseline reads and other service setup may do synchronous I/O before its first await.
+		// Keep that work off the UI dispatcher so startup remains responsive.
+		return Task.Run(() => RunHubcapStartupCheckAsync(cts, credentialGeneration));
+	}
+
+	private async Task RunHubcapStartupCheckAsync(CancellationTokenSource cts, long credentialGeneration)
+	{
+		try
+		{
+			HubcapPackageCheckReport report;
+			try
+			{
+				if (cts.IsCancellationRequested)
+					return;
+				report = await _hubcapPackageChangeService.CheckOnStartupAsync(cts.Token).ConfigureAwait(false);
+			}
+			catch (OperationCanceledException) when (cts.IsCancellationRequested)
+			{
+				return;
+			}
+			catch (Exception)
+			{
+				// Provider exception details can include request diagnostics; surface only a safe status.
+				report = new HubcapPackageCheckReport(HubcapPackageCheckStatus.Unavailable, Array.Empty<HubcapPackageChangeResult>());
+			}
+
+			var notification = CreateHubcapPackageChangeNotification(report);
+			await PublishHubcapPackageChangeNotificationAsync(notification, credentialGeneration, cts.Token).ConfigureAwait(false);
+		}
+		catch (OperationCanceledException) when (cts.IsCancellationRequested)
+		{
+			// Closing the window or changing the saved key cancels this startup-only check.
+		}
+		catch (Exception)
+		{
+			// The window may already be shutting down while a dispatcher publication is queued.
+		}
+		finally
+		{
+			lock (_hubcapOperationLock)
+			{
+				if (ReferenceEquals(_hubcapStartupCheckCts, cts))
+					_hubcapStartupCheckCts = null;
+			}
+			cts.Dispose();
+			var dispatcher = Application.Current?.Dispatcher;
+			if (dispatcher is null || dispatcher.CheckAccess())
+				CheckHubcapUpdatesCommand.NotifyCanExecuteChanged();
+			else
+			{
+				try { _ = dispatcher.InvokeAsync(CheckHubcapUpdatesCommand.NotifyCanExecuteChanged, DispatcherPriority.DataBind); }
+				catch (InvalidOperationException) { }
+			}
+		}
+	}
+
+	private bool CanCheckHubcapUpdates()
+	{
+		lock (_hubcapOperationLock)
+			return !_isHubcapDisposed && _hubcapStartupCheckCts is null && _hubcapManualCheckCts is null && _hubcapUpdateCts is null;
+	}
+
+	[RelayCommand(IncludeCancelCommand = true, CanExecute = nameof(CanCheckHubcapUpdates))]
+	private async Task CheckHubcapUpdatesAsync(CancellationToken cancellationToken)
+	{
+		CancellationTokenSource? cts = null;
+		long credentialGeneration;
+		lock (_hubcapOperationLock)
+		{
+			if (_isHubcapDisposed || _hubcapStartupCheckCts is not null || _hubcapManualCheckCts is not null || _hubcapUpdateCts is not null)
+				return;
+
+			credentialGeneration = _hubcapCredentialGeneration;
+			if (_hubcapCredentialStore.HasSavedKey)
+			{
+				cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+				_hubcapManualCheckCts = cts;
+			}
+		}
+
+		if (cts is null)
+		{
+			HubcapManualCheckProgressText = string.Empty;
+			HubcapManualCheckSummary = L.Get("Home_HubcapManualMissingKey");
+			return;
+		}
+
+		CheckHubcapUpdatesCommand.NotifyCanExecuteChanged();
+		HubcapManualCheckProgressText = string.Empty;
+		HubcapManualCheckSummary = string.Empty;
+		IsHubcapManualCheckRunning = true;
+
+		HubcapManualCheckProgress? latestProgress = null;
+		var dispatcher = Application.Current?.Dispatcher;
+		var progress = new Progress<HubcapManualCheckProgress>(value =>
+		{
+			void PublishProgress()
+			{
+				lock (_hubcapOperationLock)
+				{
+					if (_isHubcapDisposed || _hubcapCredentialGeneration != credentialGeneration || !ReferenceEquals(_hubcapManualCheckCts, cts))
+						return;
+					latestProgress = value;
+					HubcapManualCheckProgressText = L.Get("Home_HubcapManualProgress", value.Processed, value.TotalTracked);
+				}
+			}
+
+			if (dispatcher is null || dispatcher.CheckAccess())
+				PublishProgress();
+			else
+			{
+				try { _ = dispatcher.InvokeAsync(PublishProgress, DispatcherPriority.DataBind); }
+				catch (InvalidOperationException) { }
+			}
+		});
+
+		try
+		{
+			HubcapManualCheckReport report;
+			try
+			{
+				report = await Task.Run(() => _hubcapPackageChangeService.CheckAllTrackedAsync(progress, cts.Token));
+			}
+			catch (OperationCanceledException) when (cts.IsCancellationRequested)
+			{
+				report = new HubcapManualCheckReport(
+					HubcapPackageCheckStatus.Cancelled,
+					latestProgress?.TotalTracked,
+					Array.Empty<HubcapPackageChangeResult>());
+			}
+			catch (Exception)
+			{
+				report = new HubcapManualCheckReport(
+					HubcapPackageCheckStatus.Unavailable,
+					latestProgress?.TotalTracked,
+					Array.Empty<HubcapPackageChangeResult>());
+			}
+
+			var summary = CreateHubcapManualCheckSummary(report);
+			var notification = CreateHubcapResultNotification(
+				L.Get("Home_HubcapNotificationTitle"),
+				report.Observations.ToArray());
+
+			void PublishResult()
+			{
+				lock (_hubcapOperationLock)
+				{
+					if (_isHubcapDisposed || _hubcapCredentialGeneration != credentialGeneration || !ReferenceEquals(_hubcapManualCheckCts, cts))
+						return;
+					HubcapManualCheckSummary = summary;
+					HubcapManualCheckProgressText = string.Empty;
+					if (notification is not null || IsHubcapManualCheckComplete(report))
+						HubcapPackageChangeNotification = notification;
+				}
+			}
+
+			if (dispatcher is null || dispatcher.CheckAccess())
+				PublishResult();
+			else
+				await dispatcher.InvokeAsync(PublishResult, DispatcherPriority.DataBind).Task;
+		}
+		finally
+		{
+			lock (_hubcapOperationLock)
+			{
+				if (ReferenceEquals(_hubcapManualCheckCts, cts))
+				{
+					_hubcapManualCheckCts = null;
+					IsHubcapManualCheckRunning = false;
+				}
+			}
+			cts.Dispose();
+			CheckHubcapUpdatesCommand.NotifyCanExecuteChanged();
+		}
+	}
+
+	private static bool IsHubcapManualCheckComplete(HubcapManualCheckReport report) =>
+		report.Status is HubcapPackageCheckStatus.Completed or HubcapPackageCheckStatus.Cached &&
+		report.TotalTracked is int total && report.Processed >= total;
+
+	private static string CreateHubcapManualCheckSummary(HubcapManualCheckReport report)
+	{
+		var observations = report.Observations;
+		var changed = observations.Count(result => result.Kind == HubcapPackageChangeKind.Changed);
+		var unknown = observations.Count(result => result.Kind == HubcapPackageChangeKind.Unknown);
+		var unavailable = observations.Count(result => result.Kind == HubcapPackageChangeKind.Unavailable);
+		var totalText = report.TotalTracked?.ToString() ?? "?";
+		var complete = IsHubcapManualCheckComplete(report);
+
+		if (complete && report.TotalTracked == 0)
+			return L.Get("Home_HubcapManualNoGames");
+
+		string summary;
+		if (complete && changed == 0 && unknown == 0 && unavailable == 0)
+			summary = L.Get("Home_HubcapManualNoChanges", report.Processed);
+		else if (complete)
+			summary = L.Get("Home_HubcapManualComplete", report.Processed, totalText, changed, unknown, unavailable);
+		else
+			summary = L.Get("Home_HubcapManualPartial", report.Processed, totalText, changed, unknown, unavailable);
+
+		var status = report.Status switch
+		{
+			HubcapPackageCheckStatus.MissingCredential => L.Get("Home_HubcapManualMissingKey"),
+			HubcapPackageCheckStatus.CredentialUnavailable => L.Get("Home_HubcapCheckCredentialUnavailable"),
+			HubcapPackageCheckStatus.AuthenticationFailed => L.Get("Home_HubcapCheckAuthFailed"),
+			HubcapPackageCheckStatus.RateLimited when report.RetryAtUtc is { } retryAt =>
+				L.Get("Home_HubcapManualRateLimitedUntil", retryAt.ToLocalTime().ToString("g")),
+			HubcapPackageCheckStatus.RateLimited => L.Get("Home_HubcapManualRateLimited"),
+			HubcapPackageCheckStatus.Deferred when report.RetryAtUtc is { } retryAt =>
+				L.Get("Home_HubcapManualDeferred", retryAt.ToLocalTime().ToString("g")),
+			HubcapPackageCheckStatus.Deferred => L.Get("Home_HubcapManualUnavailable"),
+			HubcapPackageCheckStatus.StateUnavailable => L.Get("Home_HubcapCheckStateUnavailable"),
+			HubcapPackageCheckStatus.Unavailable => L.Get("Home_HubcapCheckUnavailable"),
+			HubcapPackageCheckStatus.Cancelled => L.Get("Home_HubcapManualCancelled"),
+			HubcapPackageCheckStatus.CredentialChanged => L.Get("Home_HubcapCheckCredentialUnavailable"),
+			HubcapPackageCheckStatus.AlreadyInProgress => L.Get("Home_HubcapManualUnavailable"),
+			_ => string.Empty
+		};
+		return string.IsNullOrEmpty(status) ? summary : $"{summary} {status}";
+	}
+
+	private async Task PublishHubcapPackageChangeNotificationAsync(
+		HubcapPackageChangeNotification? notification,
+		long credentialGeneration,
+		CancellationToken cancellationToken)
+	{
+		void PublishIfCurrent()
+		{
+			lock (_hubcapOperationLock)
+			{
+				if (_isHubcapDisposed || _hubcapCredentialGeneration != credentialGeneration || cancellationToken.IsCancellationRequested)
+					return;
+				HubcapPackageChangeNotification = notification;
+			}
+		}
+
+		var dispatcher = Application.Current?.Dispatcher;
+		if (dispatcher is null || dispatcher.CheckAccess())
+		{
+			PublishIfCurrent();
+			return;
+		}
+
+		await dispatcher.InvokeAsync(PublishIfCurrent, DispatcherPriority.DataBind, cancellationToken).Task.ConfigureAwait(false);
+	}
+
+	private void OnHubcapCredentialChanged()
+	{
+		CancellationTokenSource? cts;
+		CancellationTokenSource? manualCts;
+		CancellationTokenSource? updateCts;
+		long credentialGeneration;
+		lock (_hubcapOperationLock)
+		{
+			if (_isHubcapDisposed)
+				return;
+			credentialGeneration = ++_hubcapCredentialGeneration;
+			cts = _hubcapStartupCheckCts;
+			manualCts = _hubcapManualCheckCts;
+			updateCts = _hubcapUpdateCts;
+		}
+
+		CancelHubcapCheckSafely(cts);
+		CancelHubcapCheckSafely(manualCts);
+		CancelHubcapCheckSafely(updateCts);
+
+		void ClearIfCurrent()
+		{
+			lock (_hubcapOperationLock)
+			{
+				if (!_isHubcapDisposed && _hubcapCredentialGeneration == credentialGeneration)
+				{
+					HubcapPackageChangeNotification = null;
+					HubcapManualCheckSummary = string.Empty;
+					HubcapManualCheckProgressText = string.Empty;
+					IsHubcapManualCheckRunning = false;
+				}
+			}
+		}
+
+		var dispatcher = Application.Current?.Dispatcher;
+		if (dispatcher is null || dispatcher.CheckAccess())
+		{
+			ClearIfCurrent();
+			return;
+		}
+
+		try { _ = dispatcher.InvokeAsync(ClearIfCurrent, DispatcherPriority.DataBind); }
+		catch (InvalidOperationException) { }
+	}
+
+	private static void CancelHubcapCheckSafely(CancellationTokenSource? cts)
+	{
+		try { cts?.Cancel(); }
+		catch (ObjectDisposedException) { }
+	}
+
+	private static HubcapPackageChangeNotification? CreateHubcapPackageChangeNotification(HubcapPackageCheckReport report)
+	{
+		var title = L.Get("Home_HubcapNotificationTitle");
+		switch (report.Status)
+		{
+			case HubcapPackageCheckStatus.MissingCredential:
+			case HubcapPackageCheckStatus.Cancelled:
+			case HubcapPackageCheckStatus.CredentialChanged:
+			case HubcapPackageCheckStatus.AlreadyInProgress:
+				return null;
+			case HubcapPackageCheckStatus.CredentialUnavailable:
+				return new HubcapPackageChangeNotification(title, L.Get("Home_HubcapCheckCredentialUnavailable"), Array.Empty<string>());
+			case HubcapPackageCheckStatus.AuthenticationFailed:
+				return new HubcapPackageChangeNotification(title, L.Get("Home_HubcapCheckAuthFailed"), Array.Empty<string>());
+			case HubcapPackageCheckStatus.RateLimited:
+				return new HubcapPackageChangeNotification(title, L.Get("Home_HubcapCheckRateLimited"), Array.Empty<string>());
+			case HubcapPackageCheckStatus.StateUnavailable:
+				return new HubcapPackageChangeNotification(title, L.Get("Home_HubcapCheckStateUnavailable"), Array.Empty<string>());
+			case HubcapPackageCheckStatus.Unavailable:
+				return new HubcapPackageChangeNotification(title, L.Get("Home_HubcapCheckUnavailable"), Array.Empty<string>());
+			case HubcapPackageCheckStatus.Completed:
+			case HubcapPackageCheckStatus.Cached:
+				return CreateHubcapResultNotification(title, report.Results);
+			default:
+				return null;
+		}
+	}
+
+	private static HubcapPackageChangeNotification? CreateHubcapResultNotification(
+		string title,
+		IReadOnlyList<HubcapPackageChangeResult> results)
+	{
+		var relevantResults = results
+			.Where(result => result.Kind is HubcapPackageChangeKind.Changed or HubcapPackageChangeKind.Unknown or HubcapPackageChangeKind.Unavailable)
+			.ToArray();
+		if (relevantResults.Length == 0)
+			return null;
+
+		var changedCount = relevantResults.Count(result => result.Kind == HubcapPackageChangeKind.Changed);
+		var unknownCount = relevantResults.Count(result => result.Kind == HubcapPackageChangeKind.Unknown);
+		var unavailableCount = relevantResults.Count(result => result.Kind == HubcapPackageChangeKind.Unavailable);
+		var summary = changedCount > 0
+			? L.Get("Home_HubcapChangeSummary", changedCount, unknownCount, unavailableCount)
+			: unknownCount > 0
+				? L.Get("Home_HubcapUncertainSummary", unknownCount, unavailableCount)
+				: L.Get("Home_HubcapUnavailableSummary", unavailableCount);
+		var details = relevantResults.Take(5).Select(FormatHubcapResultDetail).ToList();
+		if (relevantResults.Length > details.Count)
+			details.Add(L.Get("Home_HubcapMoreDetails", relevantResults.Length - details.Count));
+
+		return new HubcapPackageChangeNotification(
+				title,
+				summary,
+				Array.AsReadOnly(details.ToArray()),
+				Array.AsReadOnly(relevantResults));
+	}
+
+	private static string FormatHubcapResultDetail(HubcapPackageChangeResult result)
+	{
+		var gameName = string.IsNullOrWhiteSpace(result.GameName) ? $"AppID {result.AppId}" : result.GameName;
+		var difference = result.Kind switch
+		{
+			HubcapPackageChangeKind.Unknown => L.Get("Home_HubcapUnknown"),
+			HubcapPackageChangeKind.Unavailable => L.Get("Home_HubcapUnavailable"),
+			_ => FormatHubcapDifferences(result.Differences)
+		};
+		return L.Get("Home_HubcapDetailFormat", gameName, result.AppId, difference);
+	}
+
+	private static string FormatHubcapDifferences(HubcapPackageDifference differences)
+	{
+		var descriptions = new List<string>();
+		if ((differences & HubcapPackageDifference.Metadata) != 0)
+			descriptions.Add(L.Get("Home_HubcapMetadataChanged"));
+		if ((differences & HubcapPackageDifference.ManifestIds) != 0)
+			descriptions.Add(L.Get("Home_HubcapManifestIdsChanged"));
+		if ((differences & HubcapPackageDifference.DepotsAdded) != 0)
+			descriptions.Add(L.Get("Home_HubcapDepotsAdded"));
+		if ((differences & HubcapPackageDifference.DepotsRemoved) != 0)
+			descriptions.Add(L.Get("Home_HubcapDepotsRemoved"));
+		return descriptions.Count == 0 ? L.Get("Home_HubcapChangedWithoutDetails") : string.Join("; ", descriptions);
+	}
+
+	[RelayCommand(IncludeCancelCommand = true)]
+	private async Task ApplyHubcapUpdateAsync(HubcapPackageChangeResult? change, CancellationToken cancellationToken)
+	{
+		if (_hubcapCatalogService is not { } catalog || _hubcapAcquisitionService is not { } acquisition || change is null)
+			return;
+
+		var notice = HubcapPackageChangeNotification;
+		CancellationTokenSource cts;
+		long generation;
+		lock (_hubcapOperationLock)
+		{
+			if (_isHubcapDisposed || _hubcapUpdateCts is not null || _hubcapManualCheckCts is not null || !_hubcapCredentialStore.HasSavedKey ||
+				change.Kind != HubcapPackageChangeKind.Changed || notice?.Results?.Contains(change) != true)
+				return;
+			generation = _hubcapCredentialGeneration;
+			cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			_hubcapUpdateCts = cts;
+		}
+		CheckHubcapUpdatesCommand.NotifyCanExecuteChanged();
+
+		try
+		{
+			HubcapAcquisitionResult result;
+			try
+			{
+				var lookup = await catalog.FindByAppIdAsync(change.AppId, cts.Token);
+				cts.Token.ThrowIfCancellationRequested();
+				var game = lookup.Status == HubcapCatalogQueryStatus.Success
+					? lookup.Games.SingleOrDefault(game => game.AppId == change.AppId && game.ManifestAvailable != false)
+					: null;
+				result = game is null
+					? CatalogUpdateFailure(lookup)
+					: await acquisition.AcquireUpdateOnceAsync(game,
+						(prompt, token) => HubcapAcquisitionPresentation.ConfirmAsync(_dialogService, game, prompt, token),
+						(path, token) => ConfirmHubcapLuaReplacementAsync(game, path, token), cts.Token);
+			}
+			catch (OperationCanceledException) when (cts.IsCancellationRequested)
+			{
+				result = new(HubcapAcquisitionStatus.Cancelled, false);
+			}
+			catch (Exception)
+			{
+				result = new(HubcapAcquisitionStatus.Unavailable, false);
+			}
+
+			var hasLocalRecovery = result.ImportResult is { } import &&
+				(import.RecoveryDirectory is not null || import.LuaBackupPath is not null);
+			bool current;
+			lock (_hubcapOperationLock)
+			{
+				if (_isHubcapDisposed)
+					return;
+				current = _hubcapCredentialGeneration == generation;
+				if (current && result.Status == HubcapAcquisitionStatus.Success && ReferenceEquals(HubcapPackageChangeNotification, notice))
+					HubcapPackageChangeNotification = CreateHubcapResultNotification(notice!.Title,
+						notice.Results!.Where(row => row.AppId != change.AppId).ToArray());
+			}
+
+			if (current && result.Status == HubcapAcquisitionStatus.Success)
+				await QuickRefreshAsync();
+			lock (_hubcapOperationLock)
+				if (_isHubcapDisposed || (_hubcapCredentialGeneration != generation && !hasLocalRecovery))
+					return;
+			await _dialogService.ShowAlertAsync(L.Get("Home_HubcapApplyUpdate"),
+				HubcapAcquisitionPresentation.Format(result, change.GameName, isUpdate: true));
+		}
+		finally
+		{
+			lock (_hubcapOperationLock)
+				if (ReferenceEquals(_hubcapUpdateCts, cts))
+					_hubcapUpdateCts = null;
+			cts.Dispose();
+			CheckHubcapUpdatesCommand.NotifyCanExecuteChanged();
+		}
+	}
+
+	private async Task<bool> ConfirmHubcapLuaReplacementAsync(HubcapCatalogGame game, string path, CancellationToken token)
+	{
+		if (token.IsCancellationRequested) return false;
+		var confirmed = await _dialogService.ShowConfirmAsync(
+			L.Get("Home_HubcapEditedLuaTitle"), L.Get("Home_HubcapEditedLuaBody", game.Name, path),
+			L.Get("Home_HubcapBackupAndReplace"), L.Get("Common_Cancel"), defaultToClose: true);
+		return confirmed && !token.IsCancellationRequested;
+	}
+
+	private static HubcapAcquisitionResult CatalogUpdateFailure(HubcapCatalogQueryResult lookup) => new(lookup.Status switch
+	{
+		HubcapCatalogQueryStatus.MissingCredential => HubcapAcquisitionStatus.MissingCredential,
+		HubcapCatalogQueryStatus.CredentialUnavailable => HubcapAcquisitionStatus.CredentialUnavailable,
+		HubcapCatalogQueryStatus.AuthenticationFailed => HubcapAcquisitionStatus.AuthenticationFailed,
+		HubcapCatalogQueryStatus.RateLimited => HubcapAcquisitionStatus.RateLimited,
+		HubcapCatalogQueryStatus.CredentialChanged => HubcapAcquisitionStatus.CredentialChanged,
+		HubcapCatalogQueryStatus.Cancelled => HubcapAcquisitionStatus.Cancelled,
+		_ => HubcapAcquisitionStatus.Unavailable
+	}, false, RetryAt: lookup.RetryAt);
+
+	[RelayCommand]
+	private void DismissHubcapPackageChangeNotification() => HubcapPackageChangeNotification = null;
 
 	[RelayCommand]
 	private async Task LoadedAsync()

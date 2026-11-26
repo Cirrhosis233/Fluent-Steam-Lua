@@ -27,9 +27,12 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly IHttpClientProvider _httpClientProvider;
     private readonly IBridgeServiceManager _bridgeServiceManager;
     private readonly ISteamUpdateBlocker _steamUpdateBlocker;
+    private readonly IHubcapCredentialStore _hubcapCredentialStore;
+    private readonly IHubcapUsageReader _hubcapUsageReader;
 
     /// <summary>构造期回填设置时抑制副作用，避免属性赋值直接去写 Steam 目录。</summary>
     private bool _suppressSteamUpdateSideEffects;
+    private bool _syncingDownloadMode;
     private AppSettings _settings;
 
     [ObservableProperty]
@@ -51,6 +54,55 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private string _statusMessage = string.Empty;
+
+    [ObservableProperty]
+    private bool _hasSavedHubcapKey;
+
+    [ObservableProperty]
+    private bool _isHubcapQuotaRefreshing;
+
+    private HubcapUsageSnapshot? _hubcapQuotaSnapshot;
+    private HubcapUsageStatus? _hubcapQuotaFailureStatus;
+    private DateTimeOffset? _hubcapQuotaRetryAtUtc;
+    private bool _hubcapQuotaIsStale;
+    private long _hubcapQuotaCredentialGeneration;
+    private long _hubcapQuotaRefreshGeneration;
+    private CancellationTokenSource? _hubcapQuotaRefreshCts;
+    private bool _disposed;
+
+    public string HubcapQuotaSummaryText
+    {
+        get
+        {
+            if (_hubcapQuotaSnapshot is not { } snapshot)
+                return L.Get("Settings_HubcapQuotaUnknown");
+
+            var observedAt = snapshot.ObservedAtUtc.ToLocalTime().ToString("g");
+            var key = _hubcapQuotaIsStale
+                ? "Settings_HubcapQuotaSuccessStale"
+                : "Settings_HubcapQuotaSuccess";
+            return L.Get(key, snapshot.DailyUsed, snapshot.EffectiveDailyLimit, snapshot.Remaining, observedAt);
+        }
+    }
+
+    public string HubcapQuotaStatusMessage
+    {
+        get
+        {
+            if (IsHubcapQuotaRefreshing)
+                return L.Get("Settings_HubcapQuotaRefreshing");
+            if (_hubcapQuotaFailureStatus is { } failureStatus)
+                return GetHubcapQuotaFailureMessage(failureStatus, _hubcapQuotaRetryAtUtc);
+            if (!_hubcapCredentialStore.HasSavedKey)
+                return L.Get("Settings_HubcapKeyMissingStatus");
+            return string.Empty;
+        }
+    }
+
+    public string HubcapQuotaRestrictionMessage =>
+        _hubcapQuotaSnapshot?.CanMakeRequests == false
+            ? L.Get("Settings_HubcapQuotaDenied")
+            : string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SelectedCdnOption))]
@@ -198,6 +250,7 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         RefreshCollectionView(SpeedTestResults);
         RefreshCollectionView(MirrorSpeedTestResults);
         RefreshCollectionView(ManifestTestResults);
+        NotifyHubcapQuotaPresentationChanged();
     }
 
     private static void RefreshCollectionView(System.Collections.IEnumerable collection)
@@ -217,7 +270,8 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         ISettingsService settingsService, ISteamApiService steamApiService,
         ISteamManifestRepoService manifestRepoService, IDialogService dialogService,
         IHttpClientProvider httpClientProvider, IBridgeServiceManager bridgeServiceManager,
-        ISteamUpdateBlocker steamUpdateBlocker)
+        ISteamUpdateBlocker steamUpdateBlocker, IHubcapCredentialStore hubcapCredentialStore,
+        IHubcapUsageReader hubcapUsageReader)
     {
         _steamPathService = steamPathService;
         _luaFileManager = luaFileManager;
@@ -228,7 +282,12 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         _httpClientProvider = httpClientProvider;
         _bridgeServiceManager = bridgeServiceManager;
         _steamUpdateBlocker = steamUpdateBlocker;
+        _hubcapCredentialStore = hubcapCredentialStore;
+        _hubcapUsageReader = hubcapUsageReader;
         _settings = settingsService.Load();
+        HasSavedHubcapKey = _hubcapCredentialStore.HasSavedKey;
+        _settingsService.SettingsChanged += OnSettingsChanged;
+        _hubcapCredentialStore.CredentialChanged += OnHubcapCredentialChanged;
 
         SteamPath = _settings.SteamPath;
         IsAutoRefreshEnabled = _settings.AutoRefreshEnabled;
@@ -320,9 +379,222 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         StatusMessage = string.Empty;
     }
 
+    private void OnSettingsChanged(AppSettings settings) => RefreshHubcapSettingsSnapshot(settings);
+
+    private void OnHubcapCredentialChanged()
+    {
+        var credentialGeneration = Interlocked.Increment(ref _hubcapQuotaCredentialGeneration);
+        Interlocked.Increment(ref _hubcapQuotaRefreshGeneration);
+        var cancellation = Interlocked.Exchange(ref _hubcapQuotaRefreshCts, null);
+        if (cancellation != null)
+        {
+            try { cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        void Apply()
+        {
+            if (_disposed || credentialGeneration != Interlocked.Read(ref _hubcapQuotaCredentialGeneration))
+                return;
+
+            _hubcapQuotaSnapshot = null;
+            _hubcapQuotaFailureStatus = null;
+            _hubcapQuotaRetryAtUtc = null;
+            _hubcapQuotaIsStale = false;
+            IsHubcapQuotaRefreshing = false;
+            NotifyHubcapQuotaPresentationChanged();
+            RefreshHubcapSettingsSnapshot(_settingsService.Load());
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            Apply();
+        else
+            _ = dispatcher.BeginInvoke((Action)Apply, DispatcherPriority.DataBind);
+    }
+
+    private void RefreshHubcapSettingsSnapshot(AppSettings settings)
+    {
+        void Apply()
+        {
+            if (_disposed) return;
+            _settings.EncryptedHubcapApiKey = settings.EncryptedHubcapApiKey;
+            _settings.DownloadMode = settings.DownloadMode;
+            if (DownloadMode != settings.DownloadMode)
+            {
+                _syncingDownloadMode = true;
+                try { DownloadMode = settings.DownloadMode; }
+                finally { _syncingDownloadMode = false; }
+            }
+            HasSavedHubcapKey = _hubcapCredentialStore.HasSavedKey;
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            Apply();
+        else
+            _ = dispatcher.BeginInvoke((Action)Apply);
+    }
+
+    [RelayCommand]
+    private async Task RefreshHubcapQuotaAsync()
+    {
+        if (_disposed || IsHubcapQuotaRefreshing)
+            return;
+
+        if (!_hubcapCredentialStore.HasSavedKey)
+        {
+            HasSavedHubcapKey = false;
+            _hubcapQuotaSnapshot = null;
+            _hubcapQuotaIsStale = false;
+            _hubcapQuotaFailureStatus = HubcapUsageStatus.MissingCredential;
+            _hubcapQuotaRetryAtUtc = null;
+            NotifyHubcapQuotaPresentationChanged();
+            return;
+        }
+
+        var credentialGeneration = Interlocked.Read(ref _hubcapQuotaCredentialGeneration);
+        var requestGeneration = Interlocked.Increment(ref _hubcapQuotaRefreshGeneration);
+        var cancellation = new CancellationTokenSource();
+        var previousCancellation = Interlocked.Exchange(ref _hubcapQuotaRefreshCts, cancellation);
+        if (previousCancellation != null)
+        {
+            try { previousCancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        _hubcapQuotaFailureStatus = null;
+        _hubcapQuotaRetryAtUtc = null;
+        IsHubcapQuotaRefreshing = true;
+        NotifyHubcapQuotaPresentationChanged();
+
+        try
+        {
+            var result = await _hubcapUsageReader.RefreshUsageAsync(cancellation.Token);
+            if (!IsCurrentHubcapQuotaRequest(credentialGeneration, requestGeneration))
+                return;
+
+            if (result.Status == HubcapUsageStatus.Success &&
+                result.Snapshot is { } snapshot && IsDisplayableHubcapQuotaSnapshot(snapshot))
+            {
+                _hubcapQuotaSnapshot = snapshot;
+                _hubcapQuotaIsStale = false;
+                _hubcapQuotaFailureStatus = null;
+                _hubcapQuotaRetryAtUtc = null;
+            }
+            else
+            {
+                _hubcapQuotaFailureStatus = result.Status == HubcapUsageStatus.Success
+                    ? HubcapUsageStatus.Unknown
+                    : result.Status;
+                _hubcapQuotaRetryAtUtc = result.RetryAtUtc;
+                _hubcapQuotaIsStale = _hubcapQuotaSnapshot != null;
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (IsCurrentHubcapQuotaRequest(credentialGeneration, requestGeneration))
+            {
+                _hubcapQuotaFailureStatus = HubcapUsageStatus.Cancelled;
+                _hubcapQuotaRetryAtUtc = null;
+                _hubcapQuotaIsStale = _hubcapQuotaSnapshot != null;
+            }
+        }
+        catch
+        {
+            if (IsCurrentHubcapQuotaRequest(credentialGeneration, requestGeneration))
+            {
+                _hubcapQuotaFailureStatus = HubcapUsageStatus.Unavailable;
+                _hubcapQuotaRetryAtUtc = null;
+                _hubcapQuotaIsStale = _hubcapQuotaSnapshot != null;
+            }
+        }
+        finally
+        {
+            if (IsCurrentHubcapQuotaRequest(credentialGeneration, requestGeneration))
+            {
+                IsHubcapQuotaRefreshing = false;
+                NotifyHubcapQuotaPresentationChanged();
+            }
+            Interlocked.CompareExchange(ref _hubcapQuotaRefreshCts, null, cancellation);
+            cancellation.Dispose();
+        }
+    }
+
+    private static bool IsDisplayableHubcapQuotaSnapshot(HubcapUsageSnapshot snapshot) =>
+        snapshot.DailyUsed >= 0 &&
+        snapshot.EffectiveDailyLimit >= 0 &&
+        snapshot.Remaining >= 0 &&
+        snapshot.ObservedAtUtc != default;
+
+    private bool IsCurrentHubcapQuotaRequest(long credentialGeneration, long requestGeneration) =>
+        !_disposed &&
+        credentialGeneration == Interlocked.Read(ref _hubcapQuotaCredentialGeneration) &&
+        requestGeneration == Interlocked.Read(ref _hubcapQuotaRefreshGeneration);
+
+    private static string GetHubcapQuotaFailureMessage(HubcapUsageStatus status, DateTimeOffset? retryAtUtc) =>
+        status switch
+        {
+            HubcapUsageStatus.MissingCredential => L.Get("Settings_HubcapKeyMissingStatus"),
+            HubcapUsageStatus.AuthenticationFailed => L.Get("Settings_HubcapQuotaAuthFailed"),
+            HubcapUsageStatus.RateLimited when retryAtUtc is { } retryAt =>
+                L.Get("Settings_HubcapQuotaRateLimited", retryAt.ToLocalTime().ToString("g")),
+            HubcapUsageStatus.RateLimited => L.Get("Settings_HubcapQuotaRateLimitedUnknown"),
+            HubcapUsageStatus.Unknown => L.Get("Settings_HubcapQuotaUnknown"),
+            _ => L.Get("Settings_HubcapQuotaError")
+        };
+
+    private void NotifyHubcapQuotaPresentationChanged()
+    {
+        OnPropertyChanged(nameof(HubcapQuotaSummaryText));
+        OnPropertyChanged(nameof(HubcapQuotaStatusMessage));
+        OnPropertyChanged(nameof(HubcapQuotaRestrictionMessage));
+    }
+
+    public bool SaveHubcapKey(string? plainKey)
+    {
+        if (!_hubcapCredentialStore.SaveKey(plainKey))
+        {
+            StatusMessage = L.Get("Settings_HubcapKeySaveFailed");
+            return false;
+        }
+
+        _settings.EncryptedHubcapApiKey = _settingsService.Load().EncryptedHubcapApiKey;
+        HasSavedHubcapKey = _hubcapCredentialStore.HasSavedKey;
+        StatusMessage = L.Get("Settings_HubcapKeySaved");
+        return true;
+    }
+
+    public bool ClearHubcapKey()
+    {
+        if (!_hubcapCredentialStore.ClearKey())
+        {
+            StatusMessage = L.Get("Settings_HubcapKeyClearFailed");
+            return false;
+        }
+
+        _settings.EncryptedHubcapApiKey = _settingsService.Load().EncryptedHubcapApiKey;
+        HasSavedHubcapKey = _hubcapCredentialStore.HasSavedKey;
+        StatusMessage = L.Get("Settings_HubcapKeyCleared");
+        return true;
+    }
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        Interlocked.Increment(ref _hubcapQuotaCredentialGeneration);
+        Interlocked.Increment(ref _hubcapQuotaRefreshGeneration);
+        var cancellation = Interlocked.Exchange(ref _hubcapQuotaRefreshCts, null);
+        if (cancellation != null)
+        {
+            try { cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
         _steamApiService.CdnAutoSwitched -= OnCdnAutoSwitched;
+        _settingsService.SettingsChanged -= OnSettingsChanged;
+        _hubcapCredentialStore.CredentialChanged -= OnHubcapCredentialChanged;
         LocalizationService.Instance.PropertyChanged -= OnLocalizationChanged;
         if (_statusTimer != null)
         {
@@ -1313,12 +1585,14 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnDownloadModeChanged(string value)
     {
+        if (_syncingDownloadMode) return;
         _settings.DownloadMode = value;
         _settingsService.Save(_settings);
         StatusMessage = value switch
         {
             "Remote" => L.Get("Settings_ModeRemote"),
             "DepotKey" => L.Get("Settings_ModeLocal"),
+            "Hubcap" => L.Get("Settings_ModeHubcap"),
             _ => ""
         };
         if (!string.IsNullOrEmpty(StatusMessage))

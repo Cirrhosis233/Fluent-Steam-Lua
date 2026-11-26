@@ -319,7 +319,59 @@ Style="{StaticResource SettingsCardStyle}">
                                 </ComboBox.Background>
                                 <ComboBoxItem Content="{l:Loc Settings_LocalCache}" Tag="DepotKey"/>
                                 <ComboBoxItem Content="{l:Loc Settings_RemoteRepo}" Tag="Remote"/>
+                                <ComboBoxItem Content="{l:Loc Ruku_HubcapSource}" Tag="Hubcap"/>
                             </ComboBox>
+                        </ui:SettingsCard>
+
+                        <ui:SettingsCard Header="{l:Loc Settings_HubcapKey}" Margin="0,0,0,8"
+                                         Description="{l:Loc Settings_HubcapKeyDesc}"
+                                         Style="{StaticResource SettingsCardStyle}">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal">
+                                    <PasswordBox x:Name="HubcapApiKeyBox" Width="260" Padding="8,6" Height="36"
+                                                 AutomationProperties.Name="{l:Loc Settings_HubcapKey}"
+                                                 VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                                    <Button Content="{l:Loc Settings_HubcapKeySave}" Padding="14,6" Margin="0,0,8,0"
+                                            Click="SaveHubcapKey_Click"/>
+                                    <Button Content="{l:Loc Settings_HubcapKeyClear}" Padding="14,6"
+                                            IsEnabled="{Binding HasSavedHubcapKey}"
+                                            Click="ClearHubcapKey_Click"/>
+                                </StackPanel>
+                                <TextBlock Text="{l:Loc Settings_HubcapKeySavedStatus}" Margin="0,8,0,0" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Visibility="{Binding HasSavedHubcapKey, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                <TextBlock Text="{l:Loc Settings_HubcapKeyMissingStatus}" Margin="0,8,0,0" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Visibility="{Binding HasSavedHubcapKey, Converter={StaticResource InvertedBoolToVisibilityConverter}}"/>
+                                <Border CornerRadius="6" Background="{DynamicResource ControlAltFillColorSecondaryBrush}"
+                                        Margin="0,12,0,0" Padding="10,8">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                            <TextBlock Text="{l:Loc Settings_HubcapQuotaTitle}" FontSize="13" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                            <TextBlock Text="{l:Loc Settings_HubcapQuotaDesc}" TextWrapping="Wrap" FontSize="12"
+                                                       Margin="0,2,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                            <TextBlock Text="{Binding HubcapQuotaSummaryText}" TextWrapping="Wrap" FontSize="12"
+                                                       Margin="0,6,0,0" Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                            <TextBlock Text="{Binding HubcapQuotaStatusMessage}" TextWrapping="Wrap" FontSize="12"
+                                                       Margin="0,4,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                       Visibility="{Binding HubcapQuotaStatusMessage, Converter={StaticResource StringNotEmptyToVisibilityConverter}}"/>
+                                            <TextBlock Text="{Binding HubcapQuotaRestrictionMessage}" TextWrapping="Wrap" FontSize="12"
+                                                       Margin="0,4,0,0" Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                                       Visibility="{Binding HubcapQuotaRestrictionMessage, Converter={StaticResource StringNotEmptyToVisibilityConverter}}"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Content="{l:Loc Settings_HubcapQuotaRefresh}"
+                                                AutomationProperties.Name="{l:Loc Settings_HubcapQuotaRefresh}"
+                                                Command="{Binding RefreshHubcapQuotaCommand}"
+                                                IsEnabled="{Binding HasSavedHubcapKey}"
+                                                Padding="12,6" VerticalAlignment="Center"/>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
                         </ui:SettingsCard>
 
                         <ui:SettingsCard Header="{l:Loc Settings_Mirror}" Margin="0,0,0,8"

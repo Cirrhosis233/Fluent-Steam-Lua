@@ -90,6 +90,19 @@
                     <SolidColorBrush Color="{DynamicResource CardBackgroundFillColorDefault}" Opacity="0.45"/>
                 </Border.Background>
                 <StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12" VerticalAlignment="Center">
+                        <TextBlock Text="{l:Loc Ruku_ImportSource}" FontSize="13" Margin="0,0,12,0"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" VerticalAlignment="Center"/>
+                        <ComboBox SelectedValue="{Binding SelectedImportSource, Mode=TwoWay}"
+                                  SelectedValuePath="Tag" MinWidth="190" Padding="8,4">
+                            <ComboBox.Background>
+                                <SolidColorBrush Color="{DynamicResource ControlFillColorDefault}" Opacity="0.45"/>
+                            </ComboBox.Background>
+                            <ComboBoxItem Content="{l:Loc Settings_LocalCache}" Tag="DepotKey"/>
+                            <ComboBoxItem Content="{l:Loc Settings_RemoteRepo}" Tag="Remote"/>
+                            <ComboBoxItem Content="{l:Loc Ruku_HubcapSource}" Tag="Hubcap"/>
+                        </ComboBox>
+                    </StackPanel>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -133,6 +146,12 @@
                             </StackPanel>
                         </Button>
                     </Grid>
+
+                    <Button Content="{l:Loc Ruku_QueryHubcapFallback}"
+                            Command="{Binding QueryHubcapFallbackCommand}"
+                            Padding="12,6" Margin="0,12,0,0" HorizontalAlignment="Left"
+                            Visibility="{Binding CanQueryHubcapFallback, Converter={StaticResource BoolToVisibilityConverter}}"
+                            IsEnabled="{Binding IsHubcapQuerying, Converter={StaticResource BoolInvertConverter}}"/>
 
                     <StackPanel Orientation="Horizontal" Margin="0,12,0,0"
                                   Visibility="{Binding IsLocalCacheMode, Converter={StaticResource BoolToVisibilityConverter}}">
@@ -289,6 +308,89 @@
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
+            <!-- Catalog queries remain metadata-only; package acquisition uses the separately confirmed row action. -->
+            <Border CornerRadius="10" Padding="16" Margin="0,0,0,8"
+                    BorderBrush="{DynamicResource SurfaceStrokeColorDefaultBrush}" BorderThickness="1"
+                    Visibility="{Binding IsHubcapQueryPanelVisible, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Border.Background>
+                    <SolidColorBrush Color="{DynamicResource CardBackgroundFillColorDefault}" Opacity="0.45"/>
+                </Border.Background>
+                <StackPanel>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ui:ProgressRing Grid.Column="0" IsActive="{Binding IsHubcapQuerying}" Width="16" Height="16"
+                                         Margin="0,0,8,0" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text="{Binding HubcapQueryStatusMessage}" FontSize="13"
+                                   VerticalAlignment="Center" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <Button Grid.Column="2" Content="{l:Loc Ruku_HubcapCancelQuery}"
+                                Command="{Binding CancelHubcapQueryNowCommand}" Padding="10,4" Margin="8,0,0,0"
+                                Visibility="{Binding IsHubcapQuerying, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                    </Grid>
+                    <ItemsControl ItemsSource="{Binding HubcapSearchResults}"
+                                  Visibility="{Binding HubcapSearchResults.Count, Converter={StaticResource NonZeroToVisibilityConverter}}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border CornerRadius="6" Margin="0,0,0,6" Padding="10,8"
+                                        BorderBrush="{DynamicResource SurfaceStrokeColorDefaultBrush}" BorderThickness="1">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"/>
+                                            <TextBlock Text="{Binding AppId, StringFormat=AppID: {0}}" FontSize="12" Margin="0,2,0,0"
+                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="1" Text="{Binding AvailabilityText}" FontSize="12"
+                                                   VerticalAlignment="Center" Margin="12,0,0,0"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                                        <Button Grid.Column="2" Content="{l:Loc Ruku_HubcapAcquirePackage}"
+                                                Command="{Binding DataContext.AcquireHubcapPackageCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                CommandParameter="{Binding}" Margin="12,0,0,0" Padding="10,4">
+                                            <Button.Style>
+                                                <Style TargetType="Button">
+                                                    <Setter Property="IsEnabled" Value="{Binding CanAcquire}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding DataContext.IsHubcapAcquiring, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="True">
+                                                            <Setter Property="IsEnabled" Value="False"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8"
+                                Visibility="{Binding IsHubcapAcquiring, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <ui:ProgressRing IsActive="{Binding IsHubcapAcquiring}" Width="16" Height="16" Margin="0,0,8,0"/>
+                        <TextBlock Text="{l:Loc Ruku_HubcapAcquiring}" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <Button Content="{l:Loc Common_Cancel}" Command="{Binding CancelHubcapAcquisitionNowCommand}"
+                                Padding="8,3" Margin="12,0,0,0"/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding HubcapAcquisitionStatusMessage}" Margin="0,0,0,8"
+                               TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0"
+                                Visibility="{Binding HasHubcapQuery, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Button Content="{l:Loc Ruku_HubcapPreviousPage}" Command="{Binding PreviousHubcapPageCommand}"
+                                IsEnabled="{Binding HasHubcapPreviousPage}" Padding="10,4" Margin="0,0,8,0"/>
+                        <Button Content="{l:Loc Ruku_HubcapNextPage}" Command="{Binding NextHubcapPageCommand}"
+                                IsEnabled="{Binding HasHubcapNextPage}" Padding="10,4"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <!-- 搜过但无结果：给明确空提示，而不是只剩空白 -->
             <TextBlock Text="{l:Loc Ruku_NoResult}"
                        FontSize="13" HorizontalAlignment="Center" Margin="0,24,0,0"

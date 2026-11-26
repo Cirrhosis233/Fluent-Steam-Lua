@@ -51,6 +51,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="Tests\**\*" />
     <Compile Remove="SvcMonitor\**\*" />
     <EmbeddedResource Remove="SvcMonitor\**\*" />
     <None Remove="SvcMonitor\**\*" />

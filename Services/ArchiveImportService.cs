@@ -15,9 +15,19 @@ public sealed record ArchiveImportResult(
     List<string> SkippedFiles,
     List<string> FailedFiles);
 
+public sealed record ArchiveStagedFile(string FileName, string FullPath, long Length);
+
+public sealed record ArchiveImportStage(
+    IReadOnlyList<ArchiveStagedFile> Files,
+    IReadOnlyList<string> SkippedFiles);
+
 public interface IArchiveImportService
 {
     bool IsArchive(string path);
+    Task<ArchiveImportStage> ExtractToStageAsync(
+        string archivePath,
+        string ownedEmptyStageDirectory,
+        CancellationToken ct = default);
     Task<ArchiveImportResult> ImportAsync(string archivePath, IProgress<string>? status, CancellationToken ct = default);
 }
 
@@ -39,6 +49,39 @@ public class ArchiveImportService : IArchiveImportService
 
     public bool IsArchive(string path) =>
         ArchiveExts.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
+
+    public Task<ArchiveImportStage> ExtractToStageAsync(
+        string archivePath,
+        string ownedEmptyStageDirectory,
+        CancellationToken ct = default)
+    {
+        if (!File.Exists(archivePath))
+            throw new InvalidOperationException(L.Get("Svc_ArchNotFound"));
+        if (!IsArchive(archivePath))
+            throw new InvalidOperationException(L.Get("Svc_ArchBadFormat"));
+        ArgumentException.ThrowIfNullOrWhiteSpace(ownedEmptyStageDirectory);
+        ct.ThrowIfCancellationRequested();
+
+        var stageDirectory = Path.GetFullPath(ownedEmptyStageDirectory);
+        if (Directory.Exists(stageDirectory))
+        {
+            if (Directory.EnumerateFileSystemEntries(stageDirectory).Any())
+                throw new InvalidOperationException("The caller-owned archive stage directory must be empty.");
+        }
+        else
+        {
+            Directory.CreateDirectory(stageDirectory);
+        }
+
+        var extracted = new List<string>();
+        var skipped = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        ExtractEntries(archivePath, stageDirectory, seen, skipped, extracted, ct);
+
+        var files = extracted.Select(path => new ArchiveStagedFile(
+            Path.GetFileName(path), path, new FileInfo(path).Length)).ToArray();
+        return Task.FromResult(new ArchiveImportStage(files, skipped.ToArray()));
+    }
 
     public async Task<ArchiveImportResult> ImportAsync(string archivePath, IProgress<string>? status, CancellationToken ct = default)
     {

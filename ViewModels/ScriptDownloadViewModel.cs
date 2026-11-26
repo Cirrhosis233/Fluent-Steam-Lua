@@ -35,11 +35,27 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     private readonly IHttpClientProvider _httpClientProvider;
     private readonly ISteamApiService _steamApiService;
     private readonly IDialogService _dialogService;
+    private readonly IHubcapCatalogService _hubcapCatalogService;
+    private readonly IHubcapAcquisitionService? _hubcapAcquisitionService;
     private string _currentDownloadMode = "DepotKey";
+    private string _hubcapEncryptedKey = string.Empty;
+    private bool _syncingImportSource;
     private bool _disposed;
     private CancellationTokenSource? _downloadCts;
     private CancellationTokenSource? _searchCts;
     private int _searchLanguageVersion;
+    private CancellationTokenSource? _hubcapQueryCts;
+    private CancellationTokenSource? _hubcapAcquisitionCts;
+    private HubcapAcquisitionResult? _lastHubcapAcquisitionResult;
+    private string _lastHubcapAcquisitionGameName = string.Empty;
+    private readonly Stack<int> _hubcapPreviousOffsets = new();
+    private string _hubcapQueryText = string.Empty;
+    private string _hubcapFallbackAppId = string.Empty;
+    private string _hubcapStatusKey = "Ruku_HubcapReady";
+    private object?[] _hubcapStatusArgs = Array.Empty<object?>();
+    private int? _hubcapNextOffset;
+    private int _hubcapCurrentOffset;
+    private bool _isHubcapFallbackQuery;
 
     // Chinese search retains its English fallback; English requests English names.
     private static (string Cc, string Lang)[] StoreSearchLocales(string language) =>
@@ -66,6 +82,43 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     private string _statusMessage = L.Get("Ruku_Ready");
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHubcapSource))]
+    [NotifyPropertyChangedFor(nameof(CurrentDataSourceLabel))]
+    [NotifyPropertyChangedFor(nameof(LastUpdateTimeText))]
+    [NotifyPropertyChangedFor(nameof(IsRankingVisible))]
+    [NotifyPropertyChangedFor(nameof(IsSearchEmptyVisible))]
+    [NotifyPropertyChangedFor(nameof(IsHubcapQueryPanelVisible))]
+    private string _selectedImportSource = "DepotKey";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHubcapQueryPanelVisible))]
+    private bool _hasHubcapQuery;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHubcapQueryPanelVisible))]
+    private bool _canQueryHubcapFallback;
+
+    [ObservableProperty]
+    private bool _isHubcapQuerying;
+
+    [ObservableProperty]
+    private string _hubcapQueryStatusMessage = L.Get("Ruku_HubcapReady");
+
+    [ObservableProperty]
+    private bool _isHubcapAcquiring;
+
+    [ObservableProperty]
+    private string _hubcapAcquisitionStatusMessage = string.Empty;
+
+    public bool IsHubcapSource => SelectedImportSource == "Hubcap";
+
+    public bool IsHubcapQueryPanelVisible => IsHubcapSource || HasHubcapQuery || CanQueryHubcapFallback || _isHubcapFallbackQuery;
+
+    public bool HasHubcapNextPage => !IsHubcapQuerying && _hubcapNextOffset.HasValue;
+
+    public bool HasHubcapPreviousPage => !IsHubcapQuerying && _hubcapPreviousOffsets.Count > 0;
+
+    [ObservableProperty]
     private bool _includeDlc = true;
 
     [ObservableProperty]
@@ -78,7 +131,9 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     public string CurrentDataSourceLabel => _currentDownloadMode switch
     {
         "DepotKey" => L.Get("Ruku_LocalCache"),
-        _ => L.Get("Ruku_RemoteManifest")
+        "Remote" => L.Get("Ruku_RemoteManifest"),
+        "Hubcap" => L.Get("Ruku_HubcapSource"),
+        _ => L.Get("Ruku_LocalCache")
     };
 
     /// <summary>上次更新本地缓存的时间；仅本地缓存仓库模式显示，远程仓库为空。</summary>
@@ -93,7 +148,24 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     }
 
     public ObservableCollection<FoundGame> SearchResults { get; } = new();
+    public ObservableCollection<HubcapCatalogDisplayGame> HubcapSearchResults { get; } = new();
     public ObservableCollection<string> LogLines { get; } = new();
+
+    public sealed record HubcapCatalogDisplayGame(
+        string AppId, string Name, bool? ManifestAvailable, long? ManifestSize, string? ManifestUpdated)
+    {
+        public HubcapCatalogGame CatalogGame { get; init; } = new(
+            AppId, Name, null, null, ManifestAvailable, ManifestSize, ManifestUpdated, null);
+
+        public bool CanAcquire => ManifestAvailable != false;
+
+        public string AvailabilityText => ManifestAvailable switch
+        {
+            true => L.Get("Ruku_HubcapPackageAvailable"),
+            false => L.Get("Ruku_HubcapPackageUnavailable"),
+            null => L.Get("Ruku_HubcapAvailabilityUnknown")
+        };
+    }
 
     // 小黑盒热门榜单：会话内临时展示，封面名字不落盘（加载成功失败都不写日志文件）
     public ObservableCollection<RankGame> PopularRanking { get; } = new();
@@ -108,11 +180,11 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _rankingCts;
     private CancellationTokenSource? _rankingNamesCts;
 
-    // 榜单与日志区互斥：开着开关、日志为空、任一榜单有数据时才展示榜单区
-    public bool IsRankingVisible => ShowRanking && LogLines.Count == 0 &&
+    // 榜单与日志区互斥：开着开关、日志为空、任一榜单有数据时才展示榜单区；Hubcap 目录查询不展示导入榜单
+    public bool IsRankingVisible => !IsHubcapSource && ShowRanking && LogLines.Count == 0 &&
         (PopularRanking.Count > 0 || RecommendRanking.Count > 0);
 
-    public ScriptDownloadViewModel(ISteamPathService steamPathService, ISteamDepotService depotService, ISettingsService settingsService, IHttpClientProvider httpClientProvider, ISteamApiService steamApiService, IDialogService dialogService)
+    public ScriptDownloadViewModel(ISteamPathService steamPathService, ISteamDepotService depotService, ISettingsService settingsService, IHttpClientProvider httpClientProvider, ISteamApiService steamApiService, IDialogService dialogService, IHubcapCatalogService hubcapCatalogService, IHubcapAcquisitionService? hubcapAcquisitionService = null)
     {
         _steamPathService = steamPathService;
         _depotService = depotService;
@@ -120,8 +192,12 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
         _httpClientProvider = httpClientProvider;
         _steamApiService = steamApiService;
         _dialogService = dialogService;
+        _hubcapCatalogService = hubcapCatalogService;
+        _hubcapAcquisitionService = hubcapAcquisitionService;
         var bootSettings = _settingsService.Load();
-        _currentDownloadMode = bootSettings.DownloadMode;
+        _currentDownloadMode = NormalizeImportSource(bootSettings.DownloadMode);
+        _selectedImportSource = _currentDownloadMode;
+        _hubcapEncryptedKey = bootSettings.EncryptedHubcapApiKey;
         ShowRanking = bootSettings.ShowRanking;
         _settingsService.SettingsChanged += OnSettingsChanged;
         _depotService.AllSourcesUpdated += OnAllSourcesUpdated;
@@ -136,21 +212,98 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     // 搜过但无结果才显示空提示；切页清空由 MainWindow 调 ResetSearchState 复位
     public void ResetSearchState()
     {
+        CancelHubcapAcquisition();
         HasSearched = false;
+        ResetHubcapQueryState();
+        CanQueryHubcapFallback = false;
+        _hubcapFallbackAppId = string.Empty;
         RefreshSearchEmptyVisible();
     }
 
     private void RefreshSearchEmptyVisible()
-        => IsSearchEmptyVisible = HasSearched && SearchResults.Count == 0 && !IsSearching;
+        => IsSearchEmptyVisible = !IsHubcapSource && HasSearched && SearchResults.Count == 0 && !IsSearching;
 
     private void OnSettingsChanged(AppSettings settings)
     {
-        if (_currentDownloadMode == settings.DownloadMode && ShowRanking == settings.ShowRanking) return;
-        _currentDownloadMode = settings.DownloadMode;
-        ShowRanking = settings.ShowRanking;
+        void Apply()
+        {
+            var selectedSource = NormalizeImportSource(settings.DownloadMode);
+            var sourceChanged = _currentDownloadMode != selectedSource;
+            var credentialChanged = !string.Equals(_hubcapEncryptedKey, settings.EncryptedHubcapApiKey, StringComparison.Ordinal);
+            if (!sourceChanged && !credentialChanged && ShowRanking == settings.ShowRanking) return;
+
+            if (sourceChanged)
+                CancelDownload();
+            else if (credentialChanged)
+                CancelHubcapAcquisition();
+            if (sourceChanged)
+                SearchResults.Clear();
+            if (sourceChanged || credentialChanged)
+            {
+                ResetHubcapQueryState();
+                CanQueryHubcapFallback = false;
+                _hubcapFallbackAppId = string.Empty;
+            }
+
+            _hubcapEncryptedKey = settings.EncryptedHubcapApiKey;
+            _currentDownloadMode = selectedSource;
+            if (SelectedImportSource != selectedSource)
+            {
+                _syncingImportSource = true;
+                try { SelectedImportSource = selectedSource; }
+                finally { _syncingImportSource = false; }
+            }
+            ShowRanking = settings.ShowRanking;
+            OnPropertyChanged(nameof(IsLocalCacheMode));
+            OnPropertyChanged(nameof(CurrentDataSourceLabel));
+            OnPropertyChanged(nameof(LastUpdateTimeText));
+            OnPropertyChanged(nameof(IsRankingVisible));
+            OnPropertyChanged(nameof(IsSearchEmptyVisible));
+            OnPropertyChanged(nameof(IsHubcapQueryPanelVisible));
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            Apply();
+        else
+            _ = dispatcher.BeginInvoke((Action)Apply);
+    }
+
+    private static string NormalizeImportSource(string? source) => source switch
+    {
+        "Hubcap" => "Hubcap",
+        "Remote" => "Remote",
+        _ => "DepotKey"
+    };
+
+    partial void OnSelectedImportSourceChanged(string value)
+    {
+        if (_syncingImportSource) return;
+        var normalized = NormalizeImportSource(value);
+        if (!string.Equals(value, normalized, StringComparison.Ordinal))
+        {
+            _syncingImportSource = true;
+            try { SelectedImportSource = normalized; }
+            finally { _syncingImportSource = false; }
+            return;
+        }
+        if (string.Equals(_currentDownloadMode, normalized, StringComparison.Ordinal)) return;
+
+        CancelDownload();
+        _currentDownloadMode = normalized;
+        SearchResults.Clear();
+        ResetHubcapQueryState();
+        CanQueryHubcapFallback = false;
+        _hubcapFallbackAppId = string.Empty;
         OnPropertyChanged(nameof(IsLocalCacheMode));
         OnPropertyChanged(nameof(CurrentDataSourceLabel));
         OnPropertyChanged(nameof(LastUpdateTimeText));
+        OnPropertyChanged(nameof(IsRankingVisible));
+        OnPropertyChanged(nameof(IsSearchEmptyVisible));
+
+        var settings = _settingsService.Load();
+        settings.DownloadMode = normalized;
+        _settingsService.Save(settings);
     }
 
     partial void OnShowRankingChanged(bool value) => OnPropertyChanged(nameof(IsRankingVisible));
@@ -159,7 +312,7 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     public void OnNavigatedTo()
     {
         OnPropertyChanged(nameof(IsRankingVisible));
-        if (ShowRanking && (PopularRanking.Count == 0 || RecommendRanking.Count == 0) && !IsRankingLoading)
+        if (!IsHubcapSource && ShowRanking && (PopularRanking.Count == 0 || RecommendRanking.Count == 0) && !IsRankingLoading)
             _ = LoadRankingAsync();
         else if (ShowRanking && !IsRankingLoading && _rankingNamesCts == null)
             _ = RefreshRankingNamesAsync();
@@ -226,7 +379,7 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task DownloadRankGameAsync(RankGame? game)
     {
-        if (game == null || IsDownloading) return;
+        if (game == null || IsDownloading || IsHubcapSource || IsHubcapAcquiring) return;
         await ExecuteDownloadAsync(game.AppId.ToString());
     }
 
@@ -241,9 +394,14 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
         _searchLanguageVersion++;
         try { _searchCts?.Cancel(); } catch { }
         SearchResults.Clear();
-        if (HasSearched && !IsSearching && !IsDownloading) _ = SearchAsync();
+        if (!IsHubcapSource && HasSearched && !IsSearching && !IsDownloading) _ = SearchAsync();
         OnPropertyChanged(nameof(CurrentDataSourceLabel));
         OnPropertyChanged(nameof(LastUpdateTimeText));
+        HubcapQueryStatusMessage = L.Get(_hubcapStatusKey, _hubcapStatusArgs);
+        OnPropertyChanged(nameof(HubcapQueryStatusMessage));
+        RefreshHubcapAcquisitionStatus();
+        for (var i = 0; i < HubcapSearchResults.Count; i++)
+            HubcapSearchResults[i] = HubcapSearchResults[i];
         RefreshRankingTexts();
         _ = RefreshRankingNamesAsync();
     }
@@ -251,7 +409,7 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     private async Task RefreshRankingNamesAsync()
     {
         try { _rankingNamesCts?.Cancel(); } catch { }
-        if (_disposed || LocalizationService.Instance.CurrentLanguage == "zh") return;
+        if (_disposed || IsHubcapSource || LocalizationService.Instance.CurrentLanguage == "zh") return;
 
         // Resolve only the displayed cards, retaining successful names across
         // language switches without fetching or reshuffling the ranking again.
@@ -329,6 +487,8 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
         try { _downloadCts?.Cancel(); } catch { }
         _downloadCts?.Dispose();
         _downloadCts = null;
+        CancelHubcapQuery();
+        CancelHubcapAcquisition();
         try { _rankingCts?.Cancel(); } catch { }
         try { _rankingCts?.Dispose(); } catch { }
         _rankingCts = null;
@@ -340,6 +500,13 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     public void CancelDownload()
     {
         try { _downloadCts?.Cancel(); } catch { }
+        CancelHubcapQuery();
+        CancelHubcapAcquisition();
+    }
+
+    private void CancelHubcapAcquisition()
+    {
+        try { _hubcapAcquisitionCts?.Cancel(); } catch { }
     }
 
     public record FoundGame(int AppId, string Name, string CoverUrl, List<string>? CoverCandidates = null, string ReleaseDate = "")
@@ -376,7 +543,7 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task SearchAsync()
     {
-        if (IsSearching || _disposed) return;
+        if (IsSearching || IsHubcapAcquiring || _disposed) return;
         var language = LocalizationService.Instance.CurrentLanguage;
         var languageVersion = _searchLanguageVersion;
 
@@ -384,6 +551,19 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
         if (string.IsNullOrEmpty(query))
         {
             StatusMessage = L.Get("Ruku_EnterQuery");
+            return;
+        }
+
+        if (IsHubcapSource)
+        {
+            SearchResults.Clear();
+            LogLines.Clear();
+            HasSearched = false;
+            RefreshSearchEmptyVisible();
+            _isHubcapFallbackQuery = false;
+            CanQueryHubcapFallback = false;
+            _hubcapFallbackAppId = string.Empty;
+            await QueryHubcapAsync(query, offset: 0, resetPaging: true, fallback: false);
             return;
         }
 
@@ -477,8 +657,267 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
             HasSearched = true;
             RefreshSearchEmptyVisible();
             if (ReferenceEquals(_searchCts, cts)) _searchCts = null;
-            if (!_disposed && languageVersion != _searchLanguageVersion && !IsDownloading) _ = SearchAsync();
+            if (!_disposed && !IsHubcapSource && languageVersion != _searchLanguageVersion && !IsDownloading) _ = SearchAsync();
         }
+    }
+
+    [RelayCommand]
+    private async Task AcquireHubcapPackageAsync(HubcapCatalogDisplayGame? game)
+    {
+        if (!CanAcquireHubcapPackage(game) || _hubcapAcquisitionService == null) return;
+
+        var cts = new CancellationTokenSource();
+        _hubcapAcquisitionCts = cts;
+        _lastHubcapAcquisitionResult = null;
+        HubcapAcquisitionStatusMessage = string.Empty;
+        IsHubcapAcquiring = true;
+        try
+        {
+            var result = await _hubcapAcquisitionService.AcquireOnceAsync(
+                game!.CatalogGame, (prompt, token) => HubcapAcquisitionPresentation.ConfirmAsync(_dialogService, game.CatalogGame, prompt, token), cts.Token);
+            if (ReferenceEquals(_hubcapAcquisitionCts, cts))
+                SetHubcapAcquisitionResult(result, game.Name);
+        }
+        catch (OperationCanceledException)
+        {
+            if (ReferenceEquals(_hubcapAcquisitionCts, cts))
+                SetHubcapAcquisitionResult(new HubcapAcquisitionResult(HubcapAcquisitionStatus.Cancelled, false), game!.Name);
+        }
+        catch (Exception)
+        {
+            if (ReferenceEquals(_hubcapAcquisitionCts, cts))
+                SetHubcapAcquisitionResult(new HubcapAcquisitionResult(HubcapAcquisitionStatus.Unavailable, false), game!.Name);
+        }
+        finally
+        {
+            if (ReferenceEquals(_hubcapAcquisitionCts, cts))
+            {
+                _hubcapAcquisitionCts = null;
+                IsHubcapAcquiring = false;
+                cts.Dispose();
+            }
+            else
+            {
+                cts.Dispose();
+            }
+        }
+    }
+
+    private bool CanAcquireHubcapPackage(HubcapCatalogDisplayGame? game) =>
+        game is { CanAcquire: true } && HubcapSearchResults.Contains(game) &&
+        _hubcapAcquisitionService != null && !IsHubcapAcquiring && !IsDownloading && !IsSearching;
+
+    private void SetHubcapAcquisitionResult(HubcapAcquisitionResult result, string gameName)
+    {
+        _lastHubcapAcquisitionResult = result;
+        _lastHubcapAcquisitionGameName = gameName;
+        RefreshHubcapAcquisitionStatus();
+    }
+
+    private void RefreshHubcapAcquisitionStatus()
+    {
+        if (_lastHubcapAcquisitionResult is { } result)
+            HubcapAcquisitionStatusMessage = HubcapAcquisitionPresentation.Format(result, _lastHubcapAcquisitionGameName);
+    }
+
+    [RelayCommand]
+    private void CancelHubcapAcquisitionNow() => CancelHubcapAcquisition();
+
+    [RelayCommand]
+    private void CancelHubcapQueryNow() => CancelHubcapQuery();
+
+    [RelayCommand]
+    private async Task NextHubcapPageAsync()
+    {
+        if (!HasHubcapNextPage || string.IsNullOrWhiteSpace(_hubcapQueryText) || !_hubcapNextOffset.HasValue) return;
+        await QueryHubcapAsync(_hubcapQueryText, _hubcapNextOffset.Value, resetPaging: false, fallback: _isHubcapFallbackQuery);
+    }
+
+    [RelayCommand]
+    private async Task PreviousHubcapPageAsync()
+    {
+        if (!HasHubcapPreviousPage || string.IsNullOrWhiteSpace(_hubcapQueryText)) return;
+        await QueryHubcapAsync(_hubcapQueryText, _hubcapPreviousOffsets.Peek(), resetPaging: false, fallback: _isHubcapFallbackQuery);
+    }
+
+    [RelayCommand]
+    private async Task QueryHubcapFallbackAsync()
+    {
+        if (!CanQueryHubcapFallback || string.IsNullOrWhiteSpace(_hubcapFallbackAppId)) return;
+        CanQueryHubcapFallback = false;
+        _isHubcapFallbackQuery = true;
+        OnPropertyChanged(nameof(IsHubcapQueryPanelVisible));
+        var result = await QueryHubcapAsync(_hubcapFallbackAppId, offset: 0, resetPaging: true, fallback: true);
+        if (result?.Status != HubcapCatalogQueryStatus.Success)
+            CanQueryHubcapFallback = true;
+    }
+
+    private async Task<HubcapCatalogQueryResult?> QueryHubcapAsync(
+        string query, int offset, bool resetPaging, bool fallback)
+    {
+        query = query.Trim();
+        if (string.IsNullOrEmpty(query) || IsHubcapQuerying) return null;
+
+        if (resetPaging)
+        {
+            _hubcapQueryText = query;
+            _hubcapPreviousOffsets.Clear();
+            _hubcapCurrentOffset = 0;
+            _hubcapNextOffset = null;
+        }
+        else if (!string.Equals(_hubcapQueryText, query, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        CancelHubcapQuery();
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        _hubcapQueryCts = cts;
+        _isHubcapFallbackQuery = fallback;
+        OnPropertyChanged(nameof(IsHubcapQueryPanelVisible));
+        IsHubcapQuerying = true;
+        IsSearching = true;
+        HasHubcapQuery = true;
+        HubcapSearchResults.Clear();
+        SetHubcapStatus("Ruku_HubcapQuerying");
+        OnPropertyChanged(nameof(HasHubcapNextPage));
+        OnPropertyChanged(nameof(HasHubcapPreviousPage));
+
+        try
+        {
+            var isAppId = query.All(char.IsAsciiDigit);
+            var result = isAppId
+                ? await _hubcapCatalogService.FindByAppIdAsync(query, cts.Token, offset)
+                : await _hubcapCatalogService.SearchByNameAsync(query, cts.Token, offset);
+            if (!ReferenceEquals(_hubcapQueryCts, cts) || cts.IsCancellationRequested)
+                return result;
+
+            if (result.Status == HubcapCatalogQueryStatus.Success)
+            {
+                if (offset > _hubcapCurrentOffset)
+                    _hubcapPreviousOffsets.Push(_hubcapCurrentOffset);
+                else if (offset < _hubcapCurrentOffset && _hubcapPreviousOffsets.Count > 0 &&
+                         _hubcapPreviousOffsets.Peek() == offset)
+                    _hubcapPreviousOffsets.Pop();
+
+                _hubcapCurrentOffset = offset;
+                _hubcapNextOffset = result.NextOffset is int nextOffset && nextOffset > offset
+                    ? nextOffset
+                    : null;
+                foreach (var game in result.Games)
+                    HubcapSearchResults.Add(new HubcapCatalogDisplayGame(
+                        game.AppId, game.Name, game.ManifestAvailable, game.ManifestSize, game.ManifestUpdated)
+                    {
+                        CatalogGame = game
+                    });
+            }
+            else
+            {
+                _hubcapNextOffset = null;
+            }
+
+            SetHubcapStatus(result);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            if (ReferenceEquals(_hubcapQueryCts, cts))
+                SetHubcapStatus("Ruku_HubcapCancelled");
+            return new HubcapCatalogQueryResult(HubcapCatalogQueryStatus.Cancelled, Array.Empty<HubcapCatalogGame>(), false);
+        }
+        catch (Exception)
+        {
+            if (ReferenceEquals(_hubcapQueryCts, cts))
+                SetHubcapStatus("Ruku_HubcapApiUnavailable");
+            return new HubcapCatalogQueryResult(HubcapCatalogQueryStatus.Unavailable, Array.Empty<HubcapCatalogGame>(), false);
+        }
+        finally
+        {
+            if (ReferenceEquals(_hubcapQueryCts, cts))
+            {
+                IsHubcapQuerying = false;
+                IsSearching = false;
+                OnPropertyChanged(nameof(HasHubcapNextPage));
+                OnPropertyChanged(nameof(HasHubcapPreviousPage));
+                _hubcapQueryCts.Dispose();
+                _hubcapQueryCts = null;
+                HasSearched = true;
+                RefreshSearchEmptyVisible();
+            }
+            else
+            {
+                cts.Dispose();
+            }
+        }
+    }
+
+    private void SetHubcapStatus(HubcapCatalogQueryResult result)
+    {
+        var key = result.Status switch
+        {
+            HubcapCatalogQueryStatus.Success when result.Games.Count == 0 => "Ruku_HubcapNoResults",
+            HubcapCatalogQueryStatus.Success when result.FromCache => "Ruku_HubcapCachedResults",
+            HubcapCatalogQueryStatus.Success => "Ruku_HubcapResultsFound",
+            HubcapCatalogQueryStatus.InvalidQuery => "Ruku_HubcapInvalidQuery",
+            HubcapCatalogQueryStatus.MissingCredential => "Ruku_HubcapMissingCredential",
+            HubcapCatalogQueryStatus.CredentialUnavailable => "Ruku_HubcapCredentialUnavailable",
+            HubcapCatalogQueryStatus.AuthenticationFailed => "Ruku_HubcapAuthenticationFailed",
+            HubcapCatalogQueryStatus.RateLimited => "Ruku_HubcapRateLimited",
+            HubcapCatalogQueryStatus.InvalidResponse => "Ruku_HubcapInvalidResponse",
+            HubcapCatalogQueryStatus.RequestBudgetReached => "Ruku_HubcapRequestBudgetReached",
+            HubcapCatalogQueryStatus.CredentialChanged => "Ruku_HubcapCredentialChanged",
+            HubcapCatalogQueryStatus.Cancelled => "Ruku_HubcapCancelled",
+            _ => "Ruku_HubcapApiUnavailable"
+        };
+        SetHubcapStatus(key, result.Status == HubcapCatalogQueryStatus.Success ? result.Games.Count : null);
+    }
+
+    private void SetHubcapStatus(string key, params object?[] args)
+    {
+        _hubcapStatusKey = key;
+        _hubcapStatusArgs = args;
+        HubcapQueryStatusMessage = L.Get(key, args);
+    }
+
+    private void CancelHubcapQuery()
+    {
+        try { _hubcapQueryCts?.Cancel(); } catch { }
+    }
+
+    private void ResetHubcapQueryState()
+    {
+        CancelHubcapQuery();
+        HubcapSearchResults.Clear();
+        _hubcapQueryText = string.Empty;
+        _hubcapPreviousOffsets.Clear();
+        _hubcapCurrentOffset = 0;
+        _hubcapNextOffset = null;
+        HasHubcapQuery = false;
+        IsHubcapQuerying = false;
+        IsSearching = false;
+        _isHubcapFallbackQuery = false;
+        SetHubcapStatus("Ruku_HubcapReady");
+        OnPropertyChanged(nameof(IsHubcapQueryPanelVisible));
+        OnPropertyChanged(nameof(HasHubcapNextPage));
+        OnPropertyChanged(nameof(HasHubcapPreviousPage));
+    }
+
+    partial void OnGameIdChanged(string value)
+    {
+        if (IsHubcapQuerying || HasHubcapQuery)
+            ResetHubcapQueryState();
+        if (CanQueryHubcapFallback)
+        {
+            CanQueryHubcapFallback = false;
+            _hubcapFallbackAppId = string.Empty;
+        }
+    }
+
+    private void SetHubcapStatus(string key)
+    {
+        _hubcapStatusKey = key;
+        _hubcapStatusArgs = Array.Empty<object?>();
+        HubcapQueryStatusMessage = L.Get(key);
     }
 
     private async Task<(string? Name, string? HeaderImage, string ReleaseDate)> GetAppNameAsync(int appId, CancellationToken ct = default, string? language = null)
@@ -636,7 +1075,7 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task DownloadGameAsync(FoundGame game)
     {
-        if (game == null || IsDownloading) return;
+        if (game == null || IsDownloading || IsHubcapSource || IsHubcapAcquiring) return;
         await ExecuteDownloadAsync(game.AppId.ToString());
     }
 
@@ -645,6 +1084,13 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
 
     private async Task ExecuteDownloadAsync(string gameId)
     {
+        if (IsHubcapAcquiring) return;
+        if (IsHubcapSource)
+        {
+            StatusMessage = L.Get("Ruku_HubcapQueryOnly");
+            return;
+        }
+
         // 新下载先取消旧的（IsDownloading 门控下旧任务理论上已结束，这里防幽灵任务）
         CancelDownload();
         var cts = new CancellationTokenSource();
@@ -864,6 +1310,16 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
                     AddLog(L.Get("Ruku_DlcSkipped", queryResult.DlcAppIds.Count));
                 luaPath = await _depotService.GenerateLuaAsync(appId, ct, pinManifest: PinManifest, fetchNames: FetchNameComments);
             }
+        }
+        catch (MissingDepotKeysException ex)
+        {
+            AddLog(ex.Message);
+            StatusMessage = L.Get("Ruku_KeyNotRecorded");
+            _hubcapFallbackAppId = appId.ToString();
+            CanQueryHubcapFallback = true;
+            _isHubcapFallbackQuery = false;
+            OnPropertyChanged(nameof(IsHubcapQueryPanelVisible));
+            return;
         }
         catch (InvalidOperationException ex)
         {
@@ -1090,13 +1546,18 @@ public partial class ScriptDownloadViewModel : ObservableObject, IDisposable
     {
         LogService.Info(L.Get("LogCat_Home"), message);
         var line = $"[{DateTime.Now:HH:mm:ss}] {message}";
-        // 异步投递不阻塞工作线程；顺序与调用序一致
-        _ = Application.Current.Dispatcher.InvokeAsync(() =>
+        void Append()
         {
             LogLines.Add(line);
             while (LogLines.Count > MaxLogLines)
                 LogLines.RemoveAt(0);
-        });
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            Append();
+        else
+            _ = dispatcher.InvokeAsync((Action)Append);
     }
 
     [RelayCommand]

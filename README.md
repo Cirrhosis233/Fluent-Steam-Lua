@@ -45,7 +45,8 @@
 
 #### 入库管理
 - 已入库的游戏自动读取并展示封面和中文游戏名（三种布局展示自由切换）
-- 搜索预览并入库新游戏（支持 AppId / 游戏名）
+- 搜索预览并入库新游戏（支持 AppID / 游戏名）
+- 支持 Hubcap 作为独立入库来源，导入 Lua 和随包提供的仓库清单，保留包内的版本锁定
 - 查询当前游戏清单的DLC入库情况（支持一键补全DLC）
 - 从 Steam 正版账号中提取已拥有游戏的Lua清单,Bin成就文件和Manifest清单
 - 快速禁用或启用 Lua 清单的游戏入库状态，无需删除 Lua 清单
@@ -97,6 +98,14 @@
 - 内置问题反馈通道
 
 
+### 使用 Hubcap 入库
+
+1. 在「设置」中保存 Hubcap API 密钥，可在同页刷新每日额度。密钥加密保存在本机。
+2. 在游戏入库页面选择 **Hubcap**，按 AppID 或游戏名查询。查询不会下载包；正式下载需要手动确认，并可能消耗每日额度。
+3. 应用启动时会检查已通过 Hubcap 入库的游戏，也可在首页点「检查 Hubcap 更新」。检查只读取上游包信息，不会自动下载或应用更新；发现变化后可手动应用。若本地 Lua 已修改，确认替换后会先备份。
+
+Hubcap 是独立的入库来源，不会改变 OpenSteamTool 内核的上游清单源。上游包变化也不代表 Steam 发布了最新版本。
+
 ## 系统要求
 
 - Windows 10 1809+ / Windows 11
@@ -105,6 +114,12 @@
 ## 构建方法
 
 前置要求：[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)，构建时自动拉取 CloudRedirect 原生 DLL（默认跟随保留仓最新 Release，需联网，带 SHA256 校验）。要复现旧构建可固定版本：`dotnet build -p:CloudRedirectVersion=v2.6.5`。
+
+仅在本机构建，不生成发布包：
+
+```cmd
+dotnet build SteamLuaManager.csproj
+```
 
 发布为单文件可执行程序：
 

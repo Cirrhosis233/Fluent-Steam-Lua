@@ -209,6 +209,9 @@ public partial class App : Application
         autoLaunch.Start();
         mainWindow.Closed += (_, _) => autoLaunch.Dispose();
 
+        if (mainWindow.DataContext is MainViewModel homeViewModel)
+            _ = homeViewModel.CheckHubcapPackageChangesOnStartupAsync();
+
         if (settings.AutoCheckUpdateEnabled)
             _ = CheckUpdateOnStartupAsync(mainWindow);
 
@@ -771,6 +774,17 @@ public partial class App : Application
         services.AddSingleton<HubManifestMonitorService>();
         services.AddSingleton<CodeManifestMonitorService>();
         services.AddSingleton<IManifestHubKeyService, ManifestHubKeyService>();
+        services.AddSingleton<IHubcapCredentialStore, HubcapCredentialStore>();
+        services.AddSingleton<HubcapRequestCooldown>();
+        services.AddSingleton<HubcapCatalogService>();
+        services.AddSingleton<IHubcapCatalogService>(sp => sp.GetRequiredService<HubcapCatalogService>());
+        services.AddSingleton<IHubcapAcquisitionBlockSource>(sp => sp.GetRequiredService<HubcapCatalogService>());
+        services.AddSingleton<IHubcapBaselineStore, HubcapBaselineStore>();
+        services.AddSingleton<IHubcapPackageImporter, HubcapPackageImporter>();
+        services.AddSingleton<HubcapAcquisitionService>();
+        services.AddSingleton<IHubcapAcquisitionService>(sp => sp.GetRequiredService<HubcapAcquisitionService>());
+        services.AddSingleton<IHubcapUsageReader>(sp => sp.GetRequiredService<HubcapAcquisitionService>());
+        services.AddSingleton<IHubcapPackageChangeService, HubcapPackageChangeService>();
         services.AddSingleton<IOnlineFixService, OnlineFixService>();
         services.AddSingleton<ICrackToolService, CrackToolService>();
 
